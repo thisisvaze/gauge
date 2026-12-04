@@ -2,6 +2,7 @@ import AppKit
 import IOKit
 import SwiftUI
 import ServiceManagement
+import UserNotifications
 
 // MARK: - Memory
 
@@ -70,10 +71,141 @@ func machNanoseconds(_ ticks: UInt64) -> UInt64 {
     return (ticks / d) * n + (ticks % d) * n / d
 }
 
+// MARK: - Battery & Network
+
+struct Battery: Equatable {
+    var percent = 0, charging = false, plugged = false
+    var watts = 0.0, chargingWatts = 0.0
+    var health: Int? = nil, cycles = 0, minutesLeft: Int? = nil
+}
+
+func parseBattery(_ raw: [String: Any]) -> Battery? {
+    guard let cur = (raw["CurrentCapacity"] as? NSNumber)?.intValue else { return nil }
+    let maxCap = max((raw["MaxCapacity"] as? NSNumber)?.intValue ?? 100, 1)
+    let data = raw["BatteryData"] as? [String: Any] ?? [:]
+    let telem = raw["PowerTelemetryData"] as? [String: Any] ?? [:]
+    let charging = (raw["IsCharging"] as? NSNumber)?.boolValue ?? false
+    let plugged = (raw["ExternalConnected"] as? NSNumber)?.boolValue ?? false
+    let cycles = (raw["CycleCount"] as? NSNumber)?.intValue ?? 0
+    let rawMax = ((data["AppleRawMaxCapacity"] ?? raw["AppleRawMaxCapacity"] ?? data["NominalChargeCapacity"]) as? NSNumber)?.doubleValue ?? 0
+    let design = ((data["DesignCapacity"] ?? raw["DesignCapacity"]) as? NSNumber)?.doubleValue ?? 0
+    let health = rawMax > 0 && design > 0 ? min(100, Int((rawMax * 100 / design).rounded())) : nil
+    let volts = (raw["Voltage"] as? NSNumber)?.doubleValue ?? 0
+    let amps = Double(((raw["InstantAmperage"] ?? raw["Amperage"]) as? NSNumber)?.int64Value ?? 0)
+    let batPower = (telem["BatteryPower"] ?? data["BatteryPower"]) as? NSNumber
+    let chargingWatts = batPower.map { Double($0.int64Value) / 1000 } ?? (amps * volts / 1_000_000)
+    let sysLoad = ((telem["SystemLoad"]) as? NSNumber).map { Double($0.int64Value) / 1000 } ?? 0
+    let watts = sysLoad > 0 ? sysLoad : abs(chargingWatts)
+    let timeKey = charging ? "AvgTimeToFull" : (!plugged ? "AvgTimeToEmpty" : "")
+    let rawMins = timeKey.isEmpty ? nil : ((raw[timeKey] ?? data[timeKey]) as? NSNumber)?.intValue
+    let minutesLeft = rawMins.flatMap { (1..<6000).contains($0) ? $0 : nil }
+    return Battery(percent: min(100, max(0, Int((Double(cur) * 100 / Double(maxCap)).rounded()))),
+                   charging: charging, plugged: plugged, watts: max(0, watts), chargingWatts: chargingWatts,
+                   health: health, cycles: cycles, minutesLeft: minutesLeft)
+}
+
+func battery() -> Battery? {
+    var iter: io_iterator_t = 0
+    guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"), &iter) == KERN_SUCCESS else { return nil }
+    defer { IOObjectRelease(iter) }
+    let entry = IOIteratorNext(iter)
+    guard entry != 0 else { return nil }
+    defer { IOObjectRelease(entry) }
+    var props: Unmanaged<CFMutableDictionary>?
+    guard IORegistryEntryCreateCFProperties(entry, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
+          let dict = props?.takeRetainedValue() as? [String: Any] else { return nil }
+    return parseBattery(dict)
+}
+
+func batteryColor(_ b: Battery) -> NSColor? {
+    if b.plugged || b.charging { return nil }
+    return b.percent <= 10 ? .systemRed : b.percent <= 20 ? .systemOrange : nil
+}
+
+struct NetTotals: Equatable { var rx: UInt64 = 0, tx: UInt64 = 0 }
+struct Net: Equatable { var down = 0.0, up = 0.0; var total: Double { down + up } }
+
+/// 64-bit hardware interface counters (en* / pdp_ip*), avoiding 32-bit wraparound and VPN tunnel double-counting.
+func netTotals() -> NetTotals {
+    var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+    var len = 0
+    guard sysctl(&mib, 6, nil, &len, nil, 0) == 0, len > 0 else { return NetTotals() }
+    var buf = [UInt8](repeating: 0, count: len)
+    guard sysctl(&mib, 6, &buf, &len, nil, 0) == 0 else { return NetTotals() }
+    var rx: UInt64 = 0, tx: UInt64 = 0
+    buf.withUnsafeBytes { raw in
+        var off = 0
+        while off + MemoryLayout<if_msghdr>.size <= len {
+            let hdr = raw.loadUnaligned(fromByteOffset: off, as: if_msghdr.self)
+            let msgLen = Int(hdr.ifm_msglen)
+            guard msgLen > 0, off + msgLen <= len else { break }
+            if Int32(hdr.ifm_type) == RTM_IFINFO2, off + MemoryLayout<if_msghdr2>.size <= len {
+                let m = raw.loadUnaligned(fromByteOffset: off, as: if_msghdr2.self)
+                let flags = Int32(m.ifm_flags)
+                if (flags & IFF_UP) != 0, (flags & IFF_RUNNING) != 0, (flags & IFF_LOOPBACK) == 0 {
+                    var nameBuf = [CChar](repeating: 0, count: Int(IF_NAMESIZE))
+                    let name = if_indextoname(UInt32(m.ifm_index), &nameBuf).map { String(cString: $0) } ?? ""
+                    if name.hasPrefix("en") || name.hasPrefix("pdp_ip") {
+                        rx &+= m.ifm_data.ifi_ibytes
+                        tx &+= m.ifm_data.ifi_obytes
+                    }
+                }
+            }
+            off += msgLen
+        }
+    }
+    return NetTotals(rx: rx, tx: tx)
+}
+
+func netDelta(_ prev: NetTotals, _ now: NetTotals, seconds: Double) -> Net {
+    guard seconds > 0 else { return Net() }
+    let rx = now.rx >= prev.rx ? Double(now.rx - prev.rx) / seconds : 0
+    let tx = now.tx >= prev.tx ? Double(now.tx - prev.tx) / seconds : 0
+    return Net(down: rx, up: tx)
+}
+
+nonisolated struct NetProc: Equatable, Sendable { let name: String, rx: UInt64, tx: UInt64 }
+
+nonisolated func parseNettop(_ text: String) -> [pid_t: NetProc] {
+    var out: [pid_t: NetProc] = [:]
+    for line in text.split(separator: "\n") {
+        let cols = line.split(separator: ",", omittingEmptySubsequences: false)
+        guard cols.count >= 3, let dot = cols[0].lastIndex(of: "."),
+              let pid = pid_t(cols[0][cols[0].index(after: dot)...]), pid > 0,
+              let rx = UInt64(cols[1]), let tx = UInt64(cols[2]) else { continue }
+        out[pid] = NetProc(name: String(cols[0][..<dot]), rx: rx, tx: tx)
+    }
+    return out
+}
+
+@concurrent func nettop() async -> [pid_t: NetProc] {
+    let p = Process(), out = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/nettop")
+    p.arguments = ["-P", "-L", "1", "-J", "bytes_in,bytes_out", "-x", "-n"]
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    p.qualityOfService = .utility
+    guard (try? p.run()) != nil else { return [:] }
+    let data = try? out.fileHandleForReading.readToEnd()
+    p.waitUntilExit()
+    return parseNettop(String(decoding: data ?? Data(), as: UTF8.self))
+}
+
+func netRates(_ now: [pid_t: NetProc], since prev: [pid_t: NetProc], seconds: Double) -> [pid_t: Net] {
+    guard seconds > 0 else { return [:] }
+    var out: [pid_t: Net] = [:]
+    for (pid, cur) in now {
+        guard let old = prev[pid], cur.rx >= old.rx, cur.tx >= old.tx else { continue }
+        let down = Double(cur.rx - old.rx) / seconds, up = Double(cur.tx - old.tx) / seconds
+        if down > 0 || up > 0 { out[pid] = Net(down: down, up: up) }
+    }
+    return out
+}
+
 // MARK: - Processes
 
-struct Proc { var pid: pid_t, path: String, bytes: Int64, cpuTime: UInt64 = 0 }
-struct Group { var name: String, owner: pid_t?, bytes: Int64 = 0, cpu = 0.0, members: [Proc] = [] }  // owner: set when not an app bundle
+struct Proc { var pid: pid_t, path: String, bytes: Int64, cpuTime: UInt64 = 0, wakeups: UInt64 = 0, energy: UInt64 = 0 }
+struct Group { var name: String, owner: pid_t?, bytes: Int64 = 0, cpu = 0.0, energy = 0.0, net = Net(), members: [Proc] = [] }  // owner: set when not an app bundle
 
 func myProcesses() -> [Proc] {
     var pids = [pid_t](repeating: 0, count: 8192)
@@ -82,7 +214,8 @@ func myProcesses() -> [Proc] {
         var ri = rusage_info_v4()
         let ok = withUnsafeMutablePointer(to: &ri) { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) } } == 0
         // phys_footprint is Activity Monitor's "Memory" column; user + system time share mach_absolute_time's units
-        return ok && pid > 0 ? Proc(pid: pid, path: path(of: pid), bytes: Int64(ri.ri_phys_footprint), cpuTime: ri.ri_user_time &+ ri.ri_system_time) : nil
+        return ok && pid > 0 ? Proc(pid: pid, path: path(of: pid), bytes: Int64(ri.ri_phys_footprint),
+                                    cpuTime: ri.ri_user_time &+ ri.ri_system_time, wakeups: ri.ri_pkg_idle_wkups, energy: ri.ri_billed_energy) : nil
     }
 }
 
@@ -92,6 +225,21 @@ func cpuRates(_ procs: [Proc], since prev: [pid_t: UInt64], elapsed: UInt64) -> 
     var out: [pid_t: Double] = [:]
     for p in procs {
         if let t0 = prev[p.pid], p.cpuTime >= t0 { out[p.pid] = Double(p.cpuTime - t0) / Double(elapsed) }
+    }
+    return out
+}
+
+/// Composite per-process energy impact (Activity Monitor scale): CPU core % + package idle wakeups + GPU/ANE billed watts.
+func energyRates(_ procs: [Proc], cpu: [pid_t: Double], since prev: [pid_t: (wakeups: UInt64, energy: UInt64)], seconds: Double) -> [pid_t: Double] {
+    guard seconds > 0 else { return [:] }
+    var out: [pid_t: Double] = [:]
+    for p in procs {
+        let c = cpu[p.pid, default: 0]
+        let (wk, nJ): (Double, Double) = prev[p.pid].map {
+            (p.wakeups >= $0.wakeups ? Double(p.wakeups - $0.wakeups) / seconds : 0,
+             p.energy >= $0.energy ? Double(p.energy - $0.energy) / seconds / 1e9 : 0)
+        } ?? (0, 0)
+        out[p.pid] = c * 100 + wk * 0.5 + nJ * 10
     }
     return out
 }
@@ -153,7 +301,7 @@ let responsible = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility
     .map { unsafeBitCast($0, to: (@convention(c) (pid_t) -> pid_t).self) }
 
 /// One row per app: helpers live inside the app bundle, XPC services count toward the client they run for, everything else stands alone.
-func groups(_ procs: [Proc], cpu: [pid_t: Double] = [:], owner: (pid_t) -> pid_t?) -> [Group] {
+func groups(_ procs: [Proc], cpu: [pid_t: Double] = [:], energy: [pid_t: Double] = [:], net: [pid_t: Net] = [:], owner: (pid_t) -> pid_t?) -> [Group] {
     let paths = Dictionary(procs.map { ($0.pid, $0.path) }) { a, _ in a }
     var out: [String: Group] = [:]
     for p in procs {
@@ -164,6 +312,11 @@ func groups(_ procs: [Proc], cpu: [pid_t: Double] = [:], owner: (pid_t) -> pid_t
         out[key, default: Group(name: ((bundle ?? who.path) as NSString).lastPathComponent, owner: bundle == nil ? who.pid : nil)].members.append(p)
         out[key]!.bytes += p.bytes
         out[key]!.cpu += cpu[p.pid, default: 0]
+        out[key]!.energy += energy[p.pid, default: 0]
+        if let n = net[p.pid] {
+            out[key]!.net.down += n.down
+            out[key]!.net.up += n.up
+        }
     }
     return out.values.sorted { $0.bytes > $1.bytes }
 }
@@ -244,13 +397,38 @@ let home = dataRoot + NSHomeDirectory() + "/"
 let deviceSupport = home + "Library/Developer/Xcode/iOS DeviceSupport"
 
 let cleanups = [
-    Cleanup(name: "Old iOS versions (Xcode)", note: "Debug files for iOS versions your devices no longer run") { staleVersions($0.kids[deviceSupport] ?? []) },
+    Cleanup(name: "Old iOS versions (Xcode)", note: "Debug files for older iOS versions") { staleVersions($0.kids[deviceSupport] ?? []) },
     Cleanup(name: "Xcode build data", note: "Rebuilt on your next build") { _ in [home + "Library/Developer/Xcode/DerivedData"] },
     Cleanup(name: "Simulator caches", note: "Rebuilt when a simulator runs") { _ in [home + "Library/Developer/CoreSimulator/Caches"] },
     Cleanup(name: "uv cache", note: "Python packages, re-downloaded when needed") { _ in [home + ".cache/uv"] },
+    Cleanup(name: "pip cache", note: "Python wheels, re-downloaded when needed") { _ in [home + "Library/Caches/pip"] },
     Cleanup(name: "npm cache", note: "Node packages, re-downloaded when needed") { _ in [home + ".npm/_cacache"] },
     Cleanup(name: "Homebrew downloads", note: "Installers for things already installed") { _ in [home + "Library/Caches/Homebrew"] },
 ]
+
+struct CleanupItem: Identifiable, Equatable {
+    let id: String, name: String, note: String, paths: [String], bytes: Int64
+}
+
+func cleanupItems(_ tree: Tree, rules: [Cleanup] = cleanups, exists: (String) -> Bool) -> [CleanupItem] {
+    rules.compactMap { rule in
+        let paths = rule.targets(tree).filter { exists($0) && (tree.size[$0] ?? 0) > 0 }
+        let total = paths.reduce(Int64(0)) { $0 + (tree.size[$1] ?? 0) }
+        guard !paths.isEmpty, total > 0 else { return nil }
+        return CleanupItem(id: rule.name, name: rule.name, note: rule.note, paths: paths, bytes: total)
+    }
+    .sorted { $0.bytes > $1.bytes }
+}
+
+/// Immediate children of a folder from the cached scan, classified as app, file or subfolder.
+func folderChildren(_ folder: String, in tree: Tree, isDirectory: (String) -> Bool, isPackage: (String) -> Bool) -> [Big] {
+    (tree.kids[folder] ?? []).compactMap { p in
+        guard let size = tree.size[p], size > 0 else { return nil }
+        let kind: Big.Kind = isPackage(p) ? (p.hasSuffix(".app") ? .app : .file) : (isDirectory(p) ? .folder : .file)
+        return Big(path: p, bytes: size, kind: kind)
+    }
+    .sorted { $0.bytes > $1.bytes }
+}
 
 /// Xcode keeps a 5–7 GB folder per device per iOS version ("iPad17,3 27.0.1 (24A446)"). Only the newest per device is still used.
 func staleVersions(_ folders: [String]) -> [String] {
@@ -320,27 +498,42 @@ extension Tree {
 
 // MARK: - Updates
 
-/// "v1.10" is newer than "1.9".
+let releasesPage = URL(string: "https://github.com/thisisvaze/gauge/releases/latest")!
+
+/// "v1.10" is newer than "1.9", and "v1.3" is newer than "1.2.2".
 nonisolated func isNewer(_ tag: String, than version: String) -> Bool {
     tag.trimmingPrefix("v").compare(version, options: .numeric) == .orderedDescending
 }
 
-/// The latest GitHub release, unpacked next to this app, if it's newer and signed by the same developer.
-/// Your own builds (Apple Development or ad hoc signature) never match a release's, so they never update.
-@concurrent func newerRelease() async -> URL? {
+nonisolated enum UpdateCheck: Sendable {
+    case ready(version: String, app: URL)
+    case available(version: String)
+    case upToDate(version: String)
+    case failed
+}
+
+/// Checks GitHub for a newer release, unpacking it next to this app if it's signed by the same developer.
+/// Your own builds (Apple Development or ad hoc signature) never match a release's, so they return `.available` instead of auto-installing.
+@concurrent func checkUpdate() async -> UpdateCheck {
     let me = Bundle.main.bundleURL
-    guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-          let (json, _) = try? await URLSession.shared.data(from: URL(string: "https://api.github.com/repos/thisisvaze/gauge/releases/latest")!),
-          let tag = (try? JSONSerialization.jsonObject(with: json) as? [String: Any])?["tag_name"] as? String,
-          isNewer(tag, than: version),
-          let (zip, _) = try? await URLSession.shared.download(from: URL(string: "https://github.com/thisisvaze/gauge/releases/download/\(tag)/gauge.zip")!),
+    guard let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String else { return .failed }
+    var reqURL = URLRequest(url: URL(string: "https://api.github.com/repos/thisisvaze/gauge/releases/latest")!, cachePolicy: .reloadIgnoringLocalCacheData)
+    reqURL.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+    guard let (json, resp) = try? await URLSession.shared.data(for: reqURL),
+          (resp as? HTTPURLResponse)?.statusCode == 200,
+          let tag = (try? JSONSerialization.jsonObject(with: json) as? [String: Any])?["tag_name"] as? String
+    else { return .failed }
+    guard isNewer(tag, than: version) else { return .upToDate(version: version) }
+    let latest = String(tag.trimmingPrefix("v"))
+    guard let (zip, dlResp) = try? await URLSession.shared.download(from: URL(string: "https://github.com/thisisvaze/gauge/releases/download/\(tag)/gauge.zip")!),
+          (dlResp as? HTTPURLResponse)?.statusCode == 200,
           let dir = try? FileManager.default.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: me, create: true)
-    else { return nil }
+    else { return .failed }
     defer { try? FileManager.default.removeItem(at: zip) }
     let unzip = Process()
     unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
     unzip.arguments = ["-x", "-k", zip.path, dir.path]
-    guard (try? unzip.run()) != nil else { return nil }
+    guard (try? unzip.run()) != nil else { try? FileManager.default.removeItem(at: dir); return .failed }
     unzip.waitUntilExit()
     let new = dir.appending(path: "gauge.app")
     var mine: SecStaticCode?, theirs: SecStaticCode?, req: SecRequirement?
@@ -349,18 +542,28 @@ nonisolated func isNewer(_ tag: String, than version: String) -> Bool {
           SecCodeCopyDesignatedRequirement(mine, [], &req) == errSecSuccess, let req,
           SecStaticCodeCreateWithPath(new as CFURL, [], &theirs) == errSecSuccess, let theirs,
           SecStaticCodeCheckValidity(theirs, SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures), req) == errSecSuccess
-    else { return nil }
-    return new
+    else {
+        try? FileManager.default.removeItem(at: dir)
+        return .available(version: latest)
+    }
+    return .ready(version: latest, app: new)
 }
 
-/// Swap in the new app and start it. Does nothing where gauge can't write itself (not an admin, or run from Downloads).
-func install(_ new: URL) {
-    guard (try? FileManager.default.replaceItemAt(Bundle.main.bundleURL, withItemAt: new)) != nil else { return }
+/// Swap in the new app and start it. Returns false where gauge can't write itself (not an admin, or run from Downloads).
+@discardableResult
+func install(_ new: URL) -> Bool {
+    let dir = new.deletingLastPathComponent()
+    guard (try? FileManager.default.replaceItemAt(Bundle.main.bundleURL, withItemAt: new)) != nil else {
+        try? FileManager.default.removeItem(at: dir)
+        return false
+    }
+    try? FileManager.default.removeItem(at: dir)
     let open = Process()
     open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
     open.arguments = ["-n", Bundle.main.bundlePath]
-    guard (try? open.run()) != nil else { return }
+    guard (try? open.run()) != nil else { return false }
     NSApp.terminate(nil)
+    return true
 }
 
 let activityMonitor = URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app")
@@ -385,8 +588,92 @@ func cpuPct(_ share: Double) -> String {
     return p >= 10 ? String(format: "%.0f%%", p) : String(format: "%.1f%%", p)
 }
 
+func watts(_ w: Double) -> String { w >= 10 ? String(format: "%.0f W", w) : String(format: "%.1f W", w) }
+func energyScore(_ v: Double) -> String { v >= 10 ? String(format: "%.0f", v) : String(format: "%.1f", v) }
+func rate(_ bytesPerSec: Double) -> String { bytes(Int64(max(0, bytesPerSec).rounded())) + "/s" }
+func durationText(_ minutes: Int) -> String {
+    let h = minutes / 60, m = minutes % 60
+    return h > 0 ? (m > 0 ? "\(h)h \(m)m" : "\(h)h") : "\(m)m"
+}
+
+// MARK: - History & Alerts
+
+struct Sample: Equatable { let at: Date, value: Double }
+
+func appendSample(_ samples: inout [Sample], value: Double, at now: Date = .now, limit: Int = 60, minGap: TimeInterval = 1.5) {
+    if let last = samples.last, now.timeIntervalSince(last.at) < minGap { return }
+    samples.append(Sample(at: now, value: value))
+    if samples.count > limit { samples.removeFirst(samples.count - limit) }
+}
+
+enum AlertRule: String, CaseIterable {
+    case memory = "Memory pressure critical"
+    case storage = "Low storage (< 20 GB)"
+    case cpu = "Sustained high CPU (> 90%)"
+    case battery = "Low battery (< 15%)"
+    static let key = "alerts"
+    static func normalize(_ raw: [String]?) -> Set<AlertRule> {
+        Set((raw ?? []).compactMap(AlertRule.init(rawValue:)))
+    }
+    static var active: Set<AlertRule> {
+        get { normalize(UserDefaults.standard.stringArray(forKey: key)) }
+        set { UserDefaults.standard.set(allCases.filter(newValue.contains).map(\.rawValue), forKey: key) }
+    }
+}
+
+struct AlertNotice: Equatable { let rule: AlertRule, title: String, body: String }
+
+struct AlertTracker {
+    var highCPUSince: Date?
+    var lastFired: [AlertRule: Date] = [:]
+
+    mutating func check(enabled: Set<AlertRule>, mem: Memory, space: (free: Int64, total: Int64), cpu: CPU, battery: Battery?, now: Date) -> [AlertNotice] {
+        var out: [AlertNotice] = []
+        func fire(_ rule: AlertRule, cooldown: TimeInterval, title: String, body: String) {
+            if let prev = lastFired[rule], now.timeIntervalSince(prev) < cooldown { return }
+            lastFired[rule] = now
+            out.append(AlertNotice(rule: rule, title: title, body: body))
+        }
+        if enabled.contains(.memory), mem.pressure >= 4 {
+            fire(.memory, cooldown: 900, title: "Memory pressure critical", body: "\(bytes(mem.used, .memory)) of \(bytes(mem.total, .memory)) used")
+        }
+        if enabled.contains(.storage), space.total > 0, space.free < 20_000_000_000 {
+            fire(.storage, cooldown: 3600, title: "Low storage", body: "Only \(bytes(space.free)) free on disk")
+        }
+        if enabled.contains(.cpu), cpu.used > 0.90 {
+            if let since = highCPUSince {
+                if now.timeIntervalSince(since) >= 60 {
+                    fire(.cpu, cooldown: 900, title: "High CPU usage", body: "CPU has been above 90% (\(pct(cpu.used))) for over a minute")
+                }
+            } else {
+                highCPUSince = now
+            }
+        } else {
+            highCPUSince = nil
+        }
+        if enabled.contains(.battery), let b = battery, !b.plugged, !b.charging, b.percent < 15 {
+            fire(.battery, cooldown: 1800, title: "Low battery", body: "\(b.percent)% remaining" + (b.minutesLeft.map { " (\(durationText($0)) left)" } ?? ""))
+        }
+        return out
+    }
+}
+
+func requestAlertPermission() {
+    guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+}
+
+func postAlert(_ notice: AlertNotice) {
+    guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+    let content = UNMutableNotificationContent()
+    content.title = notice.title
+    content.body = notice.body
+    content.sound = .default
+    UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: notice.rule.rawValue, content: content, trigger: nil))
+}
+
 enum Bar: String, CaseIterable {
-    case memory = "Memory", storage = "Storage", cpu = "CPU", gpu = "GPU"
+    case memory = "Memory", storage = "Storage", cpu = "CPU", gpu = "GPU", battery = "Battery"
     static let key = "menuBar"
     static func normalize(_ raw: [String]?) -> [Bar] {
         guard let raw else { return [.memory, .storage] }
@@ -438,7 +725,7 @@ func switchTo(_ app: NSRunningApplication) {
 
 /// Dock apps quit gracefully (they can still ask to save); third-party background processes get SIGTERM; macOS's own get nothing.
 /// Anything still running 10 s after Quit gets force quit (see `stop`).
-func makeRow(_ g: Group, value: String, apps: [pid_t: NSRunningApplication]) -> AppRow {
+func makeRow(_ g: Group, value: String, apps: [pid_t: NSRunningApplication], note: String? = nil) -> AppRow {
     let app = g.members.compactMap { apps[$0.pid] }.filter { $0.activationPolicy != .prohibited }
         .min { $0.activationPolicy.rawValue < $1.activationPolicy.rawValue }  // the Dock app over its menu-bar helpers
     let pids = g.members.filter { !isSystem($0.path) }.map(\.pid)
@@ -446,14 +733,15 @@ func makeRow(_ g: Group, value: String, apps: [pid_t: NSRunningApplication]) -> 
     let args = g.owner.map(arguments) ?? []  // argv[0] names it "claude", not its versioned binary "2.1.310"
     let name = display(args.first.map { ($0 as NSString).lastPathComponent } ?? g.name)
     let dock = app?.activationPolicy == .regular ? app : nil
-    let detail = g.owner.map { args.joined(separator: " ") + "\nin " + (cwd($0) as NSString).abbreviatingWithTildeInPath }
+    let baseDetail = g.owner.map { args.joined(separator: " ") + "\nin " + (cwd($0) as NSString).abbreviatingWithTildeInPath }
         ?? ("\(g.members.count) processes" + (dock == nil ? "" : " · click to switch to it"))
+    let detail = [note, safe ? baseDetail : "Part of macOS, so gauge won’t quit it"].compactMap { $0 }.joined(separator: "\n")
     let quit: (Bool) -> Void = { force in
         guard force else { return stop(app, pids) }
         if let app { app.forceTerminate() } else { pids.forEach { kill($0, SIGKILL) } }
     }
     return AppRow(id: g.owner.map { "\($0)" } ?? g.name, name: name, value: value,
-                  detail: safe ? detail : "Part of macOS, so gauge won’t quit it", quit: safe ? quit : nil, icon: app?.icon,
+                  detail: detail, quit: safe ? quit : nil, icon: app?.icon,
                   open: dock.map { a in { switchTo(a) } })
 }
 
@@ -461,17 +749,35 @@ final class Model: ObservableObject {
     @Published var mem = memory()
     @Published var cpu = CPU()
     @Published var gpuUsed = 0.0
+    @Published var bat = battery()
+    @Published var net = Net()
     @Published var space = disk()
     @Published var rows: [AppRow] = []
     @Published var cpuRows: [AppRow] = []
+    @Published var energyRows: [AppRow] = []
+    @Published var netRows: [AppRow] = []
     @Published var quitting: Set<String> = []  // row ids that read "Quitting…"
     @Published var big: [Big] = []
+    @Published var cleanupRows: [CleanupItem] = []
+    @Published var treeRevision = 0
+    @Published var memHistory: [Sample] = []
+    @Published var cpuHistory: [Sample] = []
+    @Published var batHistory: [Sample] = []
+    @Published var netHistory: [Sample] = []
     @Published var scannedAt: Date?
     @Published var scanStart: Date?
     @Published var fullDiskAccess = hasFullDiskAccess()
     var prevCPU: (at: ContinuousClock.Instant, ticks: Ticks)?
-    var prevProcs: (at: UInt64, times: [pid_t: UInt64])?
+    var prevNet: (at: ContinuousClock.Instant, totals: NetTotals)?
+    var prevProcs: (at: UInt64, times: [pid_t: UInt64], power: [pid_t: (wakeups: UInt64, energy: UInt64)])?
+    var prevNetProcs: (at: ContinuousClock.Instant, snap: [pid_t: NetProc])?
     var rates: [pid_t: Double] = [:]
+    var powerRates: [pid_t: Double] = [:]
+    var netProcRates: [pid_t: Net] = [:]
+    var netProcNames: [pid_t: String] = [:]
+    var trackNetwork = false
+    var nettopRunning = false
+    var openTree: Tree?
     let cache = URL.cachesDirectory.appending(path: "dev.vaze.Gauge/scan.txt")
     var trashPath: String { dataRoot + NSHomeDirectory() + "/.Trash" }
 
@@ -482,12 +788,16 @@ final class Model: ObservableObject {
     /// The last scan, read from disk only while it's needed: kept in memory it was a third of gauge's footprint.
     func load() -> Tree? { (try? String(contentsOf: cache, encoding: .utf8)).map(parseDu) }
 
-    /// The "biggest things" list, with when each was last opened (Spotlight) or changed. Re-checks the disk so removed items drop out.
-    func rebuild(_ tree: Tree? = nil) {
+    func activeTree() -> Tree? {
+        if let openTree { return openTree }
+        let t = load()
+        openTree = t
+        return t
+    }
+
+    private func dated(_ items: [Big]) -> [Big] {
         let fm = FileManager.default
-        let found = (tree ?? load()).map { candidates($0, isDirectory: { var d: ObjCBool = false; return fm.fileExists(atPath: $0, isDirectory: &d) && d.boolValue },
-                                                     isPackage: { NSWorkspace.shared.isFilePackage(atPath: $0) }) } ?? []
-        big = found.prefix(40).filter { fm.fileExists(atPath: $0.path) }.map { item in
+        return items.filter { fm.fileExists(atPath: $0.path) }.map { item in
             var item = item
             let url = URL(fileURLWithPath: userPath(item.path))
             let opened = NSMetadataItem(url: url)?.value(forAttribute: NSMetadataItemLastUsedDateKey) as? Date
@@ -495,6 +805,47 @@ final class Model: ObservableObject {
             item.opened = opened != nil
             return item
         }
+    }
+
+    /// The "biggest things" list and safe clean-ups, re-checking the disk so removed items drop out.
+    func rebuild(_ tree: Tree? = nil) {
+        let fm = FileManager.default
+        let t = tree ?? activeTree()
+        if let tree { openTree = tree }
+        let found = t.map { candidates($0, isDirectory: { var d: ObjCBool = false; return fm.fileExists(atPath: $0, isDirectory: &d) && d.boolValue },
+                                       isPackage: { NSWorkspace.shared.isFilePackage(atPath: $0) }) } ?? []
+        big = dated(Array(found.prefix(40)))
+        cleanupRows = t.map { cleanupItems($0) { fm.fileExists(atPath: $0) } } ?? []
+        treeRevision += 1
+    }
+
+    func folderSize(_ folder: String) -> Int64? { activeTree()?.size[folder] }
+
+    /// Children inside a drilled-in folder: cached ≥ 100 MB items first, falling back to direct files ≥ 1 MB when all children are smaller.
+    func children(of folder: String) -> [Big] {
+        let fm = FileManager.default
+        if let t = activeTree() {
+            let kids = folderChildren(folder, in: t,
+                                      isDirectory: { var d: ObjCBool = false; return fm.fileExists(atPath: $0, isDirectory: &d) && d.boolValue },
+                                      isPackage: { NSWorkspace.shared.isFilePackage(atPath: $0) })
+            let existing = dated(kids)
+            if !existing.isEmpty { return existing }
+        }
+        let dir = URL(fileURLWithPath: userPath(folder))
+        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .contentModificationDateKey]
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]) else { return [] }
+        let prefix = folder.hasSuffix("/") ? folder : folder + "/"
+        let files: [Big] = urls.compactMap { url in
+            guard let v = try? url.resourceValues(forKeys: keys) else { return nil }
+            let isPkg = v.isPackage ?? false, isDir = v.isDirectory ?? false
+            guard !isDir || isPkg else { return nil }
+            let size = Int64(v.totalFileAllocatedSize ?? v.fileAllocatedSize ?? 0)
+            guard size >= 1_000_000 else { return nil }
+            let path = prefix + url.lastPathComponent
+            let kind: Big.Kind = isPkg && path.hasSuffix(".app") ? .app : .file
+            return Big(path: path, bytes: size, kind: kind, date: v.contentModificationDate)
+        }
+        return files.sorted { $0.bytes > $1.bytes }
     }
 
     @discardableResult func sampleCPU() -> Bool {
@@ -507,27 +858,108 @@ final class Model: ObservableObject {
         return !warm
     }
 
+    @discardableResult func sampleNet() -> Bool {
+        let now = netTotals(), t = ContinuousClock.now
+        guard let prev = prevNet else { prevNet = (t, now); return true }
+        let dt = t - prev.at
+        let secs = Double(dt.components.seconds) + Double(dt.components.attoseconds) / 1e18
+        if secs < 0.15 { return false }
+        let warm = secs < 15
+        if warm { net = netDelta(prev.totals, now, seconds: secs) }
+        prevNet = (t, now)
+        return !warm
+    }
+
+    func recordHistory(at now: Date = .now) {
+        appendSample(&memHistory, value: Double(mem.used), at: now)
+        appendSample(&cpuHistory, value: cpu.used, at: now)
+        if let b = bat { appendSample(&batHistory, value: b.watts, at: now) }
+        appendSample(&netHistory, value: net.total, at: now)
+    }
+
+    func sampleNetworkProcs() {
+        guard trackNetwork, !nettopRunning else { return }
+        nettopRunning = true
+        Task {
+            let snap = await nettop()
+            let now = ContinuousClock.now
+            nettopRunning = false
+            guard trackNetwork else { return }
+            if let prev = prevNetProcs {
+                let dt = now - prev.at
+                let secs = Double(dt.components.seconds) + Double(dt.components.attoseconds) / 1e18
+                if secs >= 0.15, secs < 15 {
+                    netProcRates = netRates(snap, since: prev.snap, seconds: secs)
+                    netProcNames = snap.mapValues(\.name)
+                    prevNetProcs = (now, snap)
+                    rebuildNetRows()
+                } else if secs >= 15 {
+                    prevNetProcs = (now, snap)
+                    netProcRates = [:]
+                }
+            } else {
+                prevNetProcs = (now, snap)
+                try? await Task.sleep(for: .milliseconds(500))
+                if trackNetwork { sampleNetworkProcs() }
+            }
+        }
+    }
+
+    private func rebuildNetRows(procs: [Proc]? = nil, apps: [pid_t: NSRunningApplication]? = nil, limit: Int = 25) {
+        let p = procs ?? myProcesses()
+        let a = apps ?? Dictionary(NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }) { first, _ in first }
+        let known = Set(p.map(\.pid))
+        var combined = groups(p, net: netProcRates, owner: { responsible?($0) })
+        // Include active system/other-user PIDs from nettop as read-only rows
+        for (pid, n) in netProcRates where !known.contains(pid) && n.total >= 500 {
+            let name = netProcNames[pid] ?? "\(pid)"
+            combined.append(Group(name: name, owner: pid, net: n, members: [Proc(pid: pid, path: "", bytes: 0)]))
+        }
+        netRows = combined.filter { $0.net.total >= 100 }.sorted { $0.net.total > $1.net.total }.prefix(limit).map {
+            makeRow($0, value: rate($0.net.total), apps: a, note: "↓ \(rate($0.net.down)) · ↑ \(rate($0.net.up))")
+        }
+    }
+
     @discardableResult func refresh(limit: Int = 25) -> Bool {
         mem = memory()
         gpuUsed = gpu()
+        bat = battery()
         let coldCPU = sampleCPU()
+        let coldNet = sampleNet()
+        recordHistory()
         let procs = myProcesses(), now = mach_absolute_time()
         var coldProcs = false
         if let prev = prevProcs, now >= prev.at {
             let ns = machNanoseconds(now - prev.at)
             if ns >= 150_000_000 {
-                if ns < 10_000_000_000 { rates = cpuRates(procs, since: prev.times, elapsed: now - prev.at) } else { rates = [:]; coldProcs = true }
-                prevProcs = (now, Dictionary(procs.map { ($0.pid, $0.cpuTime) }) { a, _ in a })
+                if ns < 10_000_000_000 {
+                    rates = cpuRates(procs, since: prev.times, elapsed: now - prev.at)
+                    powerRates = energyRates(procs, cpu: rates, since: prev.power, seconds: Double(ns) / 1e9)
+                } else {
+                    rates = [:]; powerRates = [:]; coldProcs = true
+                }
+                prevProcs = (now,
+                             Dictionary(procs.map { ($0.pid, $0.cpuTime) }) { a, _ in a },
+                             Dictionary(procs.map { ($0.pid, ($0.wakeups, $0.energy)) }) { a, _ in a })
             }
         } else {
-            prevProcs = (now, Dictionary(procs.map { ($0.pid, $0.cpuTime) }) { a, _ in a })
+            prevProcs = (now,
+                         Dictionary(procs.map { ($0.pid, $0.cpuTime) }) { a, _ in a },
+                         Dictionary(procs.map { ($0.pid, ($0.wakeups, $0.energy)) }) { a, _ in a })
             coldProcs = true
         }
         let apps = Dictionary(NSWorkspace.shared.runningApplications.map { ($0.processIdentifier, $0) }) { a, _ in a }
-        let grouped = groups(procs, cpu: rates, owner: { responsible?($0) })
+        let grouped = groups(procs, cpu: rates, energy: powerRates, net: netProcRates, owner: { responsible?($0) })
         rows = grouped.prefix(limit).map { makeRow($0, value: bytes($0.bytes, .memory), apps: apps) }
         cpuRows = grouped.sorted { ($0.cpu, $0.bytes) > ($1.cpu, $1.bytes) }.prefix(limit).map { makeRow($0, value: cpuPct($0.cpu / Double(ProcessInfo.processInfo.activeProcessorCount)), apps: apps) }
-        return coldCPU || coldProcs
+        energyRows = grouped.sorted { ($0.energy, $0.cpu, $0.bytes) > ($1.energy, $1.cpu, $1.bytes) }.prefix(limit).map {
+            makeRow($0, value: energyScore($0.energy), apps: apps, note: "Energy impact \(energyScore($0.energy))")
+        }
+        if trackNetwork {
+            rebuildNetRows(procs: procs, apps: apps, limit: limit)
+            sampleNetworkProcs()
+        }
+        return coldCPU || coldProcs || coldNet
     }
 
     /// The row reads "Quitting…" until it drops out. Past the force-quit grace (see `stop`) it's either gone or the app is asking you something.
@@ -568,16 +1000,26 @@ final class Model: ObservableObject {
     }
 
     /// False when macOS refused (e.g. an app owned by the system): show it in Finder instead, which can ask for your password.
-    @discardableResult func trash(_ path: String) -> Bool {
-        guard (try? FileManager.default.trashItem(at: URL(fileURLWithPath: userPath(path)), resultingItemURL: nil)) != nil else { return false }
-        if var tree = load() {
-            let size = tree.size[path] ?? 0
-            tree.remove(path)
-            tree.add(trashPath, size)
+    @discardableResult func trash(_ path: String) -> Bool { trashAll([path]) }
+
+    @discardableResult func trashAll(_ paths: [String]) -> Bool {
+        var moved: [String] = []
+        for path in paths {
+            if (try? FileManager.default.trashItem(at: URL(fileURLWithPath: userPath(path)), resultingItemURL: nil)) != nil {
+                moved.append(path)
+            }
+        }
+        guard !moved.isEmpty else { return false }
+        if var tree = activeTree() {
+            for path in moved {
+                let size = tree.size[path] ?? 0
+                tree.remove(path)
+                tree.add(trashPath, size)
+            }
             save(tree)
             rebuild(tree)
         }
-        return true
+        return moved.count == paths.count
     }
 }
 
@@ -593,7 +1035,8 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let popover = NSPopover()
     let model = Model()
-    var ticks = 0, bg: Timer?, live: Timer?, outside: Any?, shown: [Int] = []
+    var alerts = AlertTracker()
+    var ticks = 0, bg: Timer?, live: Timer?, outside: Any?, shown: [Int] = [], checkingUpdates = false
 
     override init() {
         super.init()
@@ -608,7 +1051,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         Task {
             try? await Task.sleep(for: .seconds(60))  // let login settle, then check once a day
             while true {
-                if let new = await newerRelease(), !popover.isShown { install(new) }  // never restart under your pointer
+                if case .ready(_, let app) = await checkUpdate() {
+                    if !popover.isShown { install(app) } else { try? FileManager.default.removeItem(at: app.deletingLastPathComponent()) }
+                }
                 try? await Task.sleep(for: .seconds(86_400))
             }
         }
@@ -635,17 +1080,28 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if ticks % (fast ? 30 : 12) == 0 { model.refreshDisk() }  // the purgeable-aware query costs ~16 ms; once a minute is plenty
         ticks += 1
         model.mem = memory()
-        if bars.contains(.cpu), model.sampleCPU() {
+        model.bat = battery()
+        let coldCPU = model.sampleCPU()
+        if bars.contains(.cpu), coldCPU {
             Task { try? await Task.sleep(for: .milliseconds(250)); self.tick() }
         }
+        _ = model.sampleNet()
         if bars.contains(.gpu) { model.gpuUsed = gpu() }
+        model.recordHistory()
+        let enabledAlerts = AlertRule.active
+        if !enabledAlerts.isEmpty {
+            for notice in alerts.check(enabled: enabledAlerts, mem: model.mem, space: model.space, cpu: model.cpu, battery: model.bat, now: .now) {
+                postAlert(notice)
+            }
+        }
         let m = model.mem, s = model.space, diskUsed = 1 - Double(s.free) / Double(max(s.total, 1))
-        let levels: [(Double, NSColor?)] = bars.map {
+        let levels: [(Double, NSColor?)] = bars.compactMap {
             switch $0 {
             case .memory: (Double(m.used) / Double(max(m.total, 1)), pressureColor(m.pressure))
             case .storage: (diskUsed, diskUsed > 0.9 ? .systemRed : nil)
             case .cpu: (model.cpu.used, model.cpu.used > 0.9 ? .systemOrange : nil)
             case .gpu: (model.gpuUsed, model.gpuUsed > 0.9 ? .systemOrange : nil)
+            case .battery: model.bat.map { (Double($0.percent) / 100, batteryColor($0)) }
             }
         }
         // Redraw only when a bar moves a pixel or changes color: most ticks change nothing you could see
@@ -654,6 +1110,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         var tip = ["Memory \(bytes(m.used, .memory)) of \(bytes(m.total, .memory))", "\(bytes(s.free)) free on disk"]
         if bars.contains(.cpu) { tip.append("CPU \(pct(model.cpu.used))") }
         if bars.contains(.gpu) { tip.append("GPU \(pct(model.gpuUsed))") }
+        if let b = model.bat, bars.contains(.battery) { tip.append("Battery \(b.percent)%") }
         let text = tip.joined(separator: " · ")
         if status.button?.toolTip != text { status.button?.toolTip = text }
     }
@@ -665,7 +1122,7 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let open = menu.addItem(withTitle: "Open gauge", action: #selector(showDashboard), keyEquivalent: "")
             open.target = self
             let barsMenu = NSMenu(), active = Bar.active
-            for bar in Bar.allCases {
+            for bar in Bar.allCases where bar != .battery || model.bat != nil {
                 let item = barsMenu.addItem(withTitle: bar.rawValue, action: #selector(toggleBar(_:)), keyEquivalent: "")
                 item.target = self
                 item.representedObject = bar.rawValue
@@ -674,12 +1131,25 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             let barsItem = menu.addItem(withTitle: "Menu Bar", action: nil, keyEquivalent: "")
             barsItem.submenu = barsMenu
+            let alertsMenu = NSMenu(), activeAlerts = AlertRule.active
+            for rule in AlertRule.allCases where rule != .battery || model.bat != nil {
+                let item = alertsMenu.addItem(withTitle: rule.rawValue, action: #selector(toggleAlert(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = rule.rawValue
+                item.state = activeAlerts.contains(rule) ? .on : .off
+            }
+            let alertsItem = menu.addItem(withTitle: "Alerts", action: nil, keyEquivalent: "")
+            alertsItem.submenu = alertsMenu
             for (title, action) in [("Activity Monitor", #selector(openActivityMonitor)),
                                     ("Storage Settings", #selector(openStorageSettings)), ("Open at Login", #selector(toggleLogin))] {
                 let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
                 item.target = self
                 if action == #selector(toggleLogin) { item.state = SMAppService.mainApp.status == .enabled ? .on : .off }
             }
+            let check = menu.addItem(withTitle: checkingUpdates ? "Checking for Updates…" : "Check for Updates…",
+                                     action: #selector(checkForUpdates), keyEquivalent: "")
+            check.target = self
+            check.isEnabled = !checkingUpdates
             menu.addItem(.separator())
             let quit = menu.addItem(withTitle: "Quit gauge", action: #selector(quitGauge), keyEquivalent: "q")
             quit.target = self
@@ -701,6 +1171,18 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         tick()
     }
 
+    @objc func toggleAlert(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String, let rule = AlertRule(rawValue: raw) else { return }
+        var active = AlertRule.active
+        if active.contains(rule) {
+            active.remove(rule)
+        } else {
+            active.insert(rule)
+            requestAlertPermission()
+        }
+        AlertRule.active = active
+    }
+
     @objc func showDashboard() { show() }
     @objc func openActivityMonitor() { NSWorkspace.shared.open(activityMonitor) }
     @objc func openStorageSettings() { NSWorkspace.shared.open(storageSettings) }
@@ -711,6 +1193,48 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } catch {
             let alert = NSAlert(error: error)
             alert.runModal()
+        }
+    }
+
+    @objc func checkForUpdates() {
+        guard !checkingUpdates else { return }
+        checkingUpdates = true
+        Task {
+            defer { self.checkingUpdates = false }
+            let result = await checkUpdate()
+            if #available(macOS 14, *) { NSApp.activate() } else { NSApp.activate(ignoringOtherApps: true) }
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            switch result {
+            case .ready(let latest, let app):
+                let current = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+                alert.messageText = "gauge \(latest) is available"
+                alert.informativeText = "You’re currently on \(current). gauge will install the update and restart."
+                alert.addButton(withTitle: "Install and Restart")
+                alert.addButton(withTitle: "Later")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    if !install(app) { NSWorkspace.shared.open(releasesPage) }
+                } else {
+                    try? FileManager.default.removeItem(at: app.deletingLastPathComponent())
+                }
+            case .available(let latest):
+                alert.messageText = "gauge \(latest) is available"
+                alert.informativeText = "This build isn’t signed like a release, so it can’t update itself. Download the latest release from GitHub."
+                alert.addButton(withTitle: "Open Releases")
+                alert.addButton(withTitle: "Later")
+                if alert.runModal() == .alertFirstButtonReturn { NSWorkspace.shared.open(releasesPage) }
+            case .upToDate(let current):
+                alert.messageText = "You’re up to date"
+                alert.informativeText = "gauge \(current) is the latest version."
+                alert.addButton(withTitle: "OK")
+                alert.runModal()
+            case .failed:
+                alert.messageText = "Couldn’t check for updates"
+                alert.informativeText = "Check your internet connection or view releases on GitHub."
+                alert.addButton(withTitle: "OK")
+                alert.addButton(withTitle: "Open Releases")
+                if alert.runModal() == .alertSecondButtonReturn { NSWorkspace.shared.open(releasesPage) }
+            }
         }
     }
 
@@ -741,6 +1265,9 @@ final class Monitor: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         live?.invalidate()
         if let outside { NSEvent.removeMonitor(outside) }
         outside = nil
+        model.trackNetwork = false
+        model.prevNetProcs = nil
+        model.openTree = nil
         popover.contentViewController = nil  // free the views while closed
     }
 

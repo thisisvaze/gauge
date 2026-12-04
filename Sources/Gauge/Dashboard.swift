@@ -11,6 +11,7 @@ func tone(_ light: UInt32, _ dark: UInt32) -> Color {
 
 enum Palette {
     static let surface = tone(0xfcfcfb, 0x1a1a19), hover = tone(0xf3f2ef, 0x262624)
+    static let well = tone(0xefeee9, 0x242422), thumb = tone(0xffffff, 0x3a3a36)
     static let ink = tone(0x252522, 0xf0efec), ink2 = tone(0x52514e, 0xc3c2b7), ink3 = tone(0x73716b, 0xaaa69f)
     static let track = tone(0xe8e7e2, 0x353530)
     static let apps = tone(0x087d6b, 0x75d0b1), wired = tone(0x9460bf, 0xc5a2e5)
@@ -42,36 +43,43 @@ struct Rows<Content: View>: View {
 }
 
 struct Dashboard: View {
-    enum Resource: CaseIterable { case memory, storage, cpu }
+    enum Resource: CaseIterable { case memory, storage, cpu, battery, network }
     @ObservedObject var model: Model
     @State private var resource: Resource = .memory
+    @State private var hoveredSample: Sample?
+
+    var available: [Resource] {
+        model.bat == nil ? [.memory, .storage, .cpu, .network] : Resource.allCases
+    }
+
+    func select(_ next: Resource) {
+        hoveredSample = nil
+        resource = next
+        model.trackNetwork = (next == .network)
+        if next == .network { model.sampleNetworkProcs() }
+    }
 
     func step(_ delta: Int) {
-        let all = Resource.allCases
-        if let i = all.firstIndex(of: resource), all.indices.contains(i + delta) { resource = all[i + delta] }
+        let all = available
+        if let i = all.firstIndex(of: resource), all.indices.contains(i + delta) { select(all[i + delta]) }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                Button { resource = .memory } label: { MemoryPanel(model: model) }
-                    .buttonStyle(.plain)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(resource == .memory ? Palette.hover : .clear))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(resource == .memory ? Palette.track : .clear))
-                    .accessibilityAddTraits(resource == .memory ? .isSelected : [])
-                    .accessibilityHint("Show top apps by memory")
-                Button { resource = .storage } label: { DiskPanel(model: model) }
-                    .buttonStyle(.plain)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(resource == .storage ? Palette.hover : .clear))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(resource == .storage ? Palette.track : .clear))
-                    .accessibilityAddTraits(resource == .storage ? .isSelected : [])
-                    .accessibilityHint("Show largest items")
-                Button { resource = .cpu } label: { CPUPanel(model: model) }
-                    .buttonStyle(.plain)
-                    .background(RoundedRectangle(cornerRadius: 10).fill(resource == .cpu ? Palette.hover : .clear))
-                    .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(resource == .cpu ? Palette.track : .clear))
-                    .accessibilityAddTraits(resource == .cpu ? .isSelected : [])
-                    .accessibilityHint("Show top apps by CPU")
+            VStack(spacing: 4) {
+                HStack(spacing: 4) {
+                    panel(.memory, hint: "Show top apps by memory") { MemoryPanel(model: model) }
+                    panel(.storage, hint: "Show largest items") { DiskPanel(model: model) }
+                    panel(.cpu, hint: "Show top apps by CPU") { CPUPanel(model: model) }
+                }
+                HStack(spacing: 4) {
+                    if model.bat != nil {
+                        strip(.battery, hint: "Show battery and top energy apps") { BatteryStrip(model: model) }
+                        Rectangle().fill(Palette.track).frame(width: 1, height: 14)
+                            .opacity(resource == .battery || resource == .network ? 0 : 0.8)
+                    }
+                    strip(.network, hint: "Show live network speed and top apps") { NetworkStrip(model: model) }
+                }
             }
             .padding(6)
             .arrowKeys(left: { step(-1) }, right: { step(1) })
@@ -79,29 +87,29 @@ struct Dashboard: View {
             SwiftUI.Group {
                 switch resource {
                 case .memory:
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text("Top apps").fontWeight(.medium)
-                            Spacer()
-                            if model.mem.swap > 500_000_000 { Text("\(bytes(model.mem.swap, .memory)) swap") }
-                        }
-                        .font(.system(size: 11)).foregroundStyle(Palette.ink2)
-                        .padding(.horizontal, 8).frame(height: 28)
-                        Rows { ForEach(model.rows) { AppRowView(row: $0, model: model) } }
-                    }
+                    MetricList(title: "Top apps",
+                               meta: hoveredText(format: { bytes(Int64($0.rounded()), .memory) })
+                                    ?? (model.mem.swap > 500_000_000 ? "\(bytes(model.mem.swap, .memory)) swap" : ""),
+                               samples: model.memHistory, minSpan: Double(max(model.mem.total, 1)) * 0.18, zeroFloor: false,
+                               color: Palette.apps, hovered: $hoveredSample, rows: model.rows, model: model)
                 case .storage:
                     Explorer(model: model)
                 case .cpu:
-                    VStack(spacing: 0) {
-                        HStack {
-                            Text("Top apps").fontWeight(.medium)
-                            Spacer()
-                            Text("User \(pct(model.cpu.user)) · System \(pct(model.cpu.system))").monospacedDigit()
-                        }
-                        .font(.system(size: 11)).foregroundStyle(Palette.ink2)
-                        .padding(.horizontal, 8).frame(height: 28)
-                        Rows { ForEach(model.cpuRows) { AppRowView(row: $0, model: model) } }
-                    }
+                    MetricList(title: "Top apps",
+                               meta: hoveredText(format: pct) ?? "User \(pct(model.cpu.user)) · System \(pct(model.cpu.system))",
+                               samples: model.cpuHistory, minSpan: 0.30, zeroFloor: true,
+                               color: Palette.cpu, hovered: $hoveredSample, rows: model.cpuRows, model: model)
+                case .battery:
+                    MetricList(title: "Top energy apps",
+                               meta: hoveredText(format: watts) ?? batteryMeta,
+                               samples: model.batHistory, minSpan: 8, zeroFloor: false,
+                               color: batteryTint, hovered: $hoveredSample, rows: model.energyRows, model: model)
+                case .network:
+                    MetricList(title: "Top network apps",
+                               meta: hoveredText(format: rate) ?? "↓ \(rate(model.net.down)) · ↑ \(rate(model.net.up))",
+                               samples: model.netHistory, minSpan: 100_000, zeroFloor: true,
+                               color: Palette.cpu, hovered: $hoveredSample, rows: model.netRows, model: model,
+                               emptyText: "No active transfers")
                 }
             }
             .padding(.horizontal, 8).padding(.top, 4).padding(.bottom, 10)
@@ -112,6 +120,198 @@ struct Dashboard: View {
         .foregroundStyle(Palette.ink)
         .tint(Palette.ink)
         .background(Palette.surface)
+    }
+
+    private func panel<Content: View>(_ target: Resource, hint: String, @ViewBuilder content: () -> Content) -> some View {
+        Button { select(target) } label: { content() }
+            .buttonStyle(.plain)
+            .background(RoundedRectangle(cornerRadius: 10).fill(resource == target ? Palette.hover : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(resource == target ? Palette.track : .clear))
+            .accessibilityAddTraits(resource == target ? .isSelected : [])
+            .accessibilityHint(hint)
+    }
+
+    private func strip<Content: View>(_ target: Resource, hint: String, @ViewBuilder content: () -> Content) -> some View {
+        Button { select(target) } label: { content() }
+            .buttonStyle(.plain)
+            .background(RoundedRectangle(cornerRadius: 8).fill(resource == target ? Palette.hover : .clear))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(resource == target ? Palette.track : .clear))
+            .accessibilityAddTraits(resource == target ? .isSelected : [])
+            .accessibilityHint(hint)
+    }
+
+    private func hoveredText(format: (Double) -> String) -> String? {
+        guard let s = hoveredSample else { return nil }
+        let secs = max(0, Int(Date.now.timeIntervalSince(s.at).rounded()))
+        let ago = secs < 2 ? "now" : secs < 60 ? "\(secs)s ago" : "\(secs / 60)m \(secs % 60)s ago"
+        return "\(format(s.value)) · \(ago)"
+    }
+
+    private var batteryTint: Color {
+        guard let b = model.bat else { return Palette.good }
+        if !b.plugged && !b.charging {
+            if b.percent <= 10 { return Palette.critical }
+            if b.percent <= 20 { return Palette.warning }
+        }
+        return Palette.good
+    }
+
+    private var batteryMeta: String {
+        guard let b = model.bat else { return "" }
+        var parts: [String] = []
+        if let mins = b.minutesLeft { parts.append(durationText(mins) + (b.charging ? " to full" : " left")) }
+        else if b.charging { parts.append("Charging") }
+        else if b.plugged { parts.append("Plugged in") }
+        if let h = b.health { parts.append("\(h)% health") }
+        if b.cycles > 0 { parts.append("\(b.cycles) cycles") }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct BatteryStrip: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let b = model.bat ?? Battery()
+        let tint: Color = b.charging ? Palette.good : (!b.plugged && b.percent <= 10 ? Palette.critical : !b.plugged && b.percent <= 20 ? Palette.warning : Palette.ink)
+        HStack(spacing: 6) {
+            Text("Battery").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.ink2)
+            Spacer(minLength: 4)
+            HStack(spacing: 4) {
+                if b.charging {
+                    Image(systemName: "bolt.fill").font(.system(size: 9)).foregroundStyle(Palette.good)
+                }
+                Text("\(b.percent)%").font(.system(size: 11, weight: .semibold)).foregroundStyle(tint)
+                if b.watts >= 0.1 {
+                    Text("·").foregroundStyle(Palette.ink3)
+                    Text(watts(b.watts)).font(.system(size: 10)).foregroundStyle(Palette.ink3)
+                }
+            }
+            .monospacedDigit().lineLimit(1)
+        }
+        .padding(.horizontal, 10).frame(maxWidth: .infinity).frame(height: 30)
+        .contentShape(Rectangle())
+        .help("\(b.percent)% · \(watts(b.watts))" + (b.health.map { " · \($0)% health" } ?? "") + (b.cycles > 0 ? " · \(b.cycles) cycles" : ""))
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct NetworkStrip: View {
+    @ObservedObject var model: Model
+
+    var body: some View {
+        let n = model.net
+        HStack(spacing: 6) {
+            Text("Network").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.ink2)
+            Spacer(minLength: 4)
+            HStack(spacing: 6) {
+                Text("↓ \(rate(n.down))").font(.system(size: 10.5, weight: n.down >= 1000 ? .medium : .regular))
+                    .foregroundStyle(n.down >= 1000 ? Palette.ink : Palette.ink3)
+                Text("↑ \(rate(n.up))").font(.system(size: 10)).foregroundStyle(Palette.ink3)
+            }
+            .monospacedDigit().lineLimit(1)
+        }
+        .padding(.horizontal, 10).frame(maxWidth: .infinity).frame(height: 30)
+        .contentShape(Rectangle())
+        .help("Download \(rate(n.down)) · Upload \(rate(n.up))")
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct MetricList: View {
+    let title: String, meta: String, samples: [Sample], minSpan: Double, zeroFloor: Bool, color: Color
+    @Binding var hovered: Sample?
+    let rows: [AppRow]
+    @ObservedObject var model: Model
+    var emptyText: String? = nil
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 6) {
+                Text(title).fontWeight(.medium)
+                Spacer(minLength: 4)
+                if !meta.isEmpty { Text(meta).monospacedDigit().lineLimit(1).truncationMode(.tail) }
+            }
+            .font(.system(size: 11)).foregroundStyle(Palette.ink2)
+            .padding(.horizontal, 8).frame(height: 28)
+            Sparkline(samples: samples, minSpan: minSpan, zeroFloor: zeroFloor, color: color, hovered: $hovered)
+            if rows.isEmpty, let emptyText {
+                Text(emptyText).font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Rows { ForEach(rows) { AppRowView(row: $0, model: model) } }
+            }
+        }
+    }
+}
+
+struct Sparkline: View {
+    let samples: [Sample], minSpan: Double, zeroFloor: Bool, color: Color
+    @Binding var hovered: Sample?
+
+    var body: some View {
+        GeometryReader { g in
+            let w = g.size.width, h = g.size.height
+            let loVal = samples.map(\.value).min() ?? 0
+            let hiVal = samples.map(\.value).max() ?? 0
+            let (low, span): (Double, Double) = {
+                if zeroFloor { return (0, max(minSpan, hiVal * 1.15, 1e-6)) }
+                let range = hiVal - loVal
+                let s = max(minSpan, range * 1.4, 1e-6)
+                let mid = (loVal + hiVal) / 2
+                return (max(0, mid - s / 2), s)
+            }()
+            let pts: [CGPoint] = {
+                guard samples.count >= 2 else {
+                    let y = h - 4 - CGFloat(min(1, max(0, ((samples.last?.value ?? 0) - low) / span))) * (h - 8)
+                    return [CGPoint(x: 0, y: y), CGPoint(x: w, y: y)]
+                }
+                return samples.enumerated().map { i, s in
+                    let x = w * CGFloat(i) / CGFloat(samples.count - 1)
+                    let y = h - 4 - CGFloat(min(1, max(0, (s.value - low) / span))) * (h - 8)
+                    return CGPoint(x: x, y: y)
+                }
+            }()
+            ZStack {
+                Path { p in
+                    guard let first = pts.first, let last = pts.last else { return }
+                    p.move(to: CGPoint(x: first.x, y: h))
+                    pts.forEach { p.addLine(to: $0) }
+                    p.addLine(to: CGPoint(x: last.x, y: h))
+                    p.closeSubpath()
+                }
+                .fill(LinearGradient(colors: [color.opacity(0.14), color.opacity(0)], startPoint: .top, endPoint: .bottom))
+
+                Path { p in
+                    guard let first = pts.first else { return }
+                    p.move(to: first)
+                    pts.dropFirst().forEach { p.addLine(to: $0) }
+                }
+                .stroke(color.opacity(0.85), style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
+
+                if let hovered, let idx = samples.firstIndex(of: hovered), pts.indices.contains(idx) {
+                    let pt = pts[idx]
+                    Path { p in p.move(to: CGPoint(x: pt.x, y: 2)); p.addLine(to: CGPoint(x: pt.x, y: h)) }
+                        .stroke(Palette.track, lineWidth: 1)
+                    Circle().fill(color).frame(width: 5, height: 5).position(pt)
+                }
+            }
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let loc):
+                    guard samples.count >= 2, w > 0 else { hovered = samples.last; return }
+                    let i = min(samples.count - 1, max(0, Int((loc.x / w * CGFloat(samples.count - 1)).rounded())))
+                    hovered = samples[i]
+                case .ended:
+                    hovered = nil
+                }
+            }
+        }
+        .frame(height: 32)
+        .padding(.horizontal, 8)
+        .padding(.bottom, 4)
+        .accessibilityHidden(true)
     }
 }
 
@@ -274,7 +474,7 @@ struct AppRowView: View {
                     }
                 }
             }
-            .frame(width: 62, alignment: .trailing)
+            .frame(width: 72, alignment: .trailing)
         }
         .font(.system(size: 12)).frame(height: 36).padding(.horizontal, 8)
         .background(RoundedRectangle(cornerRadius: 6).fill(hover || focused ? Palette.hover : .clear))
@@ -303,49 +503,199 @@ struct AppRowView: View {
 }
 
 struct Explorer: View {
+    enum Filter: Hashable, CaseIterable {
+        case all, kind(Big.Kind), cleanups
+        static let allCases: [Filter] = [.all] + Big.Kind.allCases.map(Filter.kind) + [.cleanups]
+        var label: String { switch self { case .all: "All items" case .kind(let k): k.rawValue case .cleanups: "Safe to clear" } }
+        var heading: String { switch self { case .all: "Largest items" case .kind(let k): "Largest \(k.rawValue.lowercased())" case .cleanups: "Safe to clear" } }
+        var icon: String { switch self { case .all: "line.3.horizontal" case .kind(let k): k.icon case .cleanups: "eraser" } }
+        func matches(_ item: Big) -> Bool { switch self { case .all: true case .kind(let k): item.kind == k case .cleanups: false } }
+    }
+
     @ObservedObject var model: Model
-    @State private var filter = "All"
+    @State private var filter: Filter = .all
+    @State private var trail: [String] = []
 
     var body: some View {
-        let shown = model.big.filter { filter == "All" || $0.kind.rawValue == filter }
+        let _ = model.treeRevision  // re-evaluate drilled folder after trashing
+        let shown = model.big.filter(filter.matches)
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Text("Largest items").font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.ink2)
-                Spacer(minLength: 4)
-                Picker("Show", selection: $filter) {
-                    Label("All items", systemImage: "line.3.horizontal").help("All items").tag("All")
-                    ForEach(Big.Kind.allCases, id: \.self) { Label($0.rawValue, systemImage: $0.icon).help($0.rawValue).tag($0.rawValue) }
-                }
-                .labelsHidden().pickerStyle(.segmented).labelStyle(.iconOnly).controlSize(.small).fixedSize()
-                if let start = model.scanStart {
-                    TimelineView(.periodic(from: start, by: 1)) { t in
-                        Text("\(Int(t.date.timeIntervalSince(start)))s").font(.system(size: 10)).foregroundStyle(Palette.ink3)
+            if let folder = trail.last {
+                HStack(spacing: 6) {
+                    Button { trail.removeLast() } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.left").font(.system(size: 10, weight: .semibold))
+                            Text((folder as NSString).lastPathComponent).lineLimit(1).truncationMode(.middle)
+                        }
+                        .font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.ink)
+                        .contentShape(Rectangle())
                     }
-                    .help("Scanning storage")
-                } else {
-                    Button("Rescan storage", systemImage: "arrow.clockwise") { model.scan() }
+                    .buttonStyle(.plain)
+                    .help("Back")
+                    Spacer(minLength: 4)
+                    if let sz = model.folderSize(folder) {
+                        Text(bytes(sz)).font(.system(size: 10)).monospacedDigit().foregroundStyle(Palette.ink3)
+                    }
+                    Button("Show in Finder", systemImage: "arrow.up.right.square") { reveal(folder) }
                         .labelStyle(.iconOnly).buttonStyle(.borderless).controlSize(.small)
-                        .help(model.scannedAt.map { "Scanned \($0.formatted(.relative(presentation: .named))). Rescan takes about a minute." } ?? "Scan storage")
+                        .foregroundStyle(Palette.ink2)
+                        .help("Show in Finder")
                 }
-            }
-            .padding(.horizontal, 8).frame(height: 32)
-            if model.scannedAt != nil {
-                Rows { ForEach(shown) { BigRow(item: $0, model: model) } }
-                if shown.isEmpty { Text("Nothing over 500 MB").font(.system(size: 12)).foregroundStyle(Palette.ink3).padding(24) }
-            } else if model.scanStart != nil {
-                ProgressView("Scanning storage…").controlSize(.small).frame(maxWidth: .infinity).frame(height: 200)
-            } else if !model.fullDiskAccess {
-                AccessCard(model: model)
+                .padding(.horizontal, 8).frame(height: 32)
+                let kids = model.children(of: folder)
+                if kids.isEmpty {
+                    VStack(spacing: 8) {
+                        Text("No items over 1 MB inside").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                        Button("Show in Finder") { reveal(folder) }.buttonStyle(.bordered).controlSize(.small)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Rows {
+                        ForEach(kids) { kid in
+                            BigRow(item: kid, model: model, showPlace: false, onOpen: kid.kind == .folder ? { trail.append(kid.path) } : nil)
+                        }
+                    }
+                }
             } else {
-                Button("Find what’s using space", systemImage: "magnifyingglass") { model.scan() }
-                    .buttonStyle(.borderless).frame(maxWidth: .infinity).frame(height: 200)
-            }
-            if !model.fullDiskAccess && model.scannedAt != nil {
-                Button("Allow Full Disk Access for a complete scan…") { NSWorkspace.shared.open(fullDiskAccessSettings) }
-                    .buttonStyle(.link).font(.system(size: 11)).padding(.top, 8)
+                HStack(spacing: 8) {
+                    Text(filter.heading).font(.system(size: 11, weight: .medium)).foregroundStyle(Palette.ink2)
+                    Spacer(minLength: 4)
+                    FilterSwitch(selection: $filter)
+                    if let start = model.scanStart {
+                        TimelineView(.periodic(from: start, by: 1)) { t in
+                            Text("\(Int(t.date.timeIntervalSince(start)))s").font(.system(size: 10)).foregroundStyle(Palette.ink3)
+                        }
+                        .help("Scanning storage")
+                    } else {
+                        Button("Rescan storage", systemImage: "arrow.clockwise") { model.scan() }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless).controlSize(.small)
+                            .foregroundStyle(Palette.ink2)
+                            .help(model.scannedAt.map { "Scanned \($0.formatted(.relative(presentation: .named))). Rescan takes about a minute." } ?? "Scan storage")
+                    }
+                }
+                .padding(.horizontal, 8).frame(height: 32)
+                if model.scannedAt != nil {
+                    if filter == .cleanups {
+                        if model.cleanupRows.isEmpty {
+                            Text("All clean").font(.system(size: 12)).foregroundStyle(Palette.ink3)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            Rows { ForEach(model.cleanupRows) { CleanupRow(item: $0, model: model) } }
+                        }
+                    } else {
+                        Rows {
+                            ForEach(shown) { item in
+                                BigRow(item: item, model: model, onOpen: item.kind == .folder ? { trail.append(item.path) } : nil)
+                            }
+                        }
+                        if shown.isEmpty { Text("Nothing over 500 MB").font(.system(size: 12)).foregroundStyle(Palette.ink3).padding(24) }
+                    }
+                } else if model.scanStart != nil {
+                    ProgressView("Scanning storage…").controlSize(.small).frame(maxWidth: .infinity).frame(height: 200)
+                } else if !model.fullDiskAccess {
+                    AccessCard(model: model)
+                } else {
+                    Button("Find what’s using space", systemImage: "magnifyingglass") { model.scan() }
+                        .buttonStyle(.borderless).frame(maxWidth: .infinity).frame(height: 200)
+                }
+                if !model.fullDiskAccess && model.scannedAt != nil {
+                    Button("Allow Full Disk Access for a complete scan…") { NSWorkspace.shared.open(fullDiskAccessSettings) }
+                        .buttonStyle(.link).font(.system(size: 11)).padding(.top, 8)
+                }
             }
         }
         .onAppear { model.rebuild() }  // drop anything deleted since, e.g. from Finder
+    }
+}
+
+struct CleanupRow: View {
+    let item: CleanupItem, model: Model
+    @State private var hover = false
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: "archivebox")
+                .font(.system(size: 12)).foregroundStyle(Palette.ink2)
+                .frame(width: 23, height: 23).background(Palette.track, in: RoundedRectangle(cornerRadius: 5))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(item.name).lineLimit(1).truncationMode(.middle)
+                Text(item.note).font(.system(size: 10)).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.tail)
+            }
+            Spacer(minLength: 6)
+            ZStack(alignment: .trailing) {
+                Text(bytes(item.bytes)).monospacedDigit().foregroundStyle(Palette.ink2)
+                    .opacity(hover || focused ? 0 : 1)
+                if hover || focused {
+                    HStack(spacing: 4) {
+                        if let first = item.paths.first {
+                            Button("Show") { reveal(first) }.buttonStyle(.bordered).controlSize(.small)
+                        }
+                        ConfirmButton(title: "Clear", confirm: "Sure?") { model.trashAll(item.paths) }
+                    }
+                }
+            }
+            .frame(width: 98, alignment: .trailing)
+        }
+        .font(.system(size: 12)).frame(height: 44).padding(.horizontal, 8)
+        .background(RoundedRectangle(cornerRadius: 6).fill(hover || focused ? Palette.hover : .clear))
+        .contentShape(Rectangle()).rowFocus().focused($focused)
+        .onHover { hover = $0 }
+        .help(item.paths.map { (String($0.dropFirst(dataRoot.count)) as NSString).abbreviatingWithTildeInPath }.joined(separator: "\n"))
+        .contextMenu {
+            if let first = item.paths.first { Button("Show in Finder") { reveal(first) } }
+            Button("Move to Trash") { model.trashAll(item.paths) }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("\(item.name), \(bytes(item.bytes))")
+    }
+}
+
+struct FilterSwitch: View {
+    @Binding var selection: Explorer.Filter
+    @Namespace private var thumb
+    @State private var hovered: Explorer.Filter?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        HStack(spacing: 1) {
+            ForEach(Explorer.Filter.allCases, id: \.self) { option in
+                let active = selection == option
+                Button { select(option) } label: {
+                    Image(systemName: option.icon)
+                        .font(.system(size: 11, weight: active ? .medium : .regular))
+                        .foregroundStyle(active ? Palette.ink : hovered == option ? Palette.ink2 : Palette.ink3)
+                        .frame(width: 24, height: 20)
+                        .background {
+                            if active {
+                                Capsule().fill(Palette.thumb)
+                                    .overlay(Capsule().strokeBorder(scheme == .dark ? .white.opacity(0.08) : .black.opacity(0.05), lineWidth: 0.5))
+                                    .shadow(color: .black.opacity(scheme == .dark ? 0.3 : 0.08), radius: 1.5, y: 0.5)
+                                    .matchedGeometryEffect(id: "thumb", in: thumb)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .onHover { hovered = $0 ? option : (hovered == option ? nil : hovered) }
+                .help(option.label)
+                .accessibilityLabel(option.label)
+                .accessibilityAddTraits(active ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(Capsule().fill(Palette.well))
+        .arrowKeys(left: { step(-1) }, right: { step(1) })
+    }
+
+    func select(_ option: Explorer.Filter) {
+        if reduceMotion { selection = option } else { withAnimation(.easeOut(duration: 0.16)) { selection = option } }
+    }
+
+    func step(_ delta: Int) {
+        let all = Explorer.Filter.allCases
+        if let i = all.firstIndex(of: selection), all.indices.contains(i + delta) { select(all[i + delta]) }
     }
 }
 
@@ -385,6 +735,8 @@ struct AccessCard: View {
 
 struct BigRow: View {
     let item: Big, model: Model
+    var showPlace = true
+    var onOpen: (() -> Void)? = nil
     @State private var hover = false
     @FocusState private var focused: Bool
     @State private var confirmingTrash = false
@@ -397,14 +749,23 @@ struct BigRow: View {
         HStack(spacing: 9) {
             Image(nsImage: NSWorkspace.shared.icon(forFile: userPath(item.path))).resizable().frame(width: 23, height: 23)
             VStack(alignment: .leading, spacing: 1) {
-                Text(item.kind == .app ? String(name.dropLast(4)) : name).lineLimit(1).truncationMode(.middle)
-                Text(place).font(.system(size: 10)).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
+                HStack(spacing: 4) {
+                    Text(item.kind == .app ? String(name.dropLast(4)) : name).lineLimit(1).truncationMode(.middle)
+                    if onOpen != nil {
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Palette.ink3)
+                    }
+                }
+                if showPlace {
+                    Text(place).font(.system(size: 10)).foregroundStyle(Palette.ink3).lineLimit(1).truncationMode(.middle)
+                }
             }
             Spacer(minLength: 6)
             ZStack(alignment: .trailing) {
                 VStack(alignment: .trailing, spacing: 1) {
                     Text(bytes(item.bytes)).monospacedDigit().foregroundStyle(Palette.ink2)
-                    Text(age).font(.system(size: 9)).fontWeight(stale ? .semibold : .regular).foregroundStyle(stale ? Palette.ink2 : Palette.ink3)
+                    if !age.isEmpty {
+                        Text(age).font(.system(size: 9)).fontWeight(stale ? .semibold : .regular).foregroundStyle(stale ? Palette.ink2 : Palette.ink3)
+                    }
                 }
                 .opacity((hover || focused || confirmingTrash) && trashable(item.path) ? 0 : 1)
                 if (hover || focused || confirmingTrash) && trashable(item.path) {
@@ -416,13 +777,16 @@ struct BigRow: View {
             }
             .frame(width: 98, alignment: .trailing)
         }
-        .font(.system(size: 12)).frame(height: 44).padding(.horizontal, 8)
+        .font(.system(size: 12)).frame(height: showPlace ? 44 : 38).padding(.horizontal, 8)
         .background(RoundedRectangle(cornerRadius: 6).fill(hover || focused || confirmingTrash ? Palette.hover : .clear))
         .contentShape(Rectangle()).rowFocus().focused($focused)
+        .onTapGesture { onOpen?() }
         .onHover { hover = $0 }
         .help((String(item.path.dropFirst(dataRoot.count)) as NSString).abbreviatingWithTildeInPath
+              + (onOpen != nil ? "\nClick to open inside gauge" : "")
               + (item.date.map { "\n" + (item.opened ? "Last opened " : "Last changed ") + $0.formatted(date: .abbreviated, time: .omitted) } ?? ""))
         .contextMenu {
+            if let onOpen { Button("Open Folder") { onOpen() } }
             Button("Show in Finder") { reveal(item.path) }
             if trashable(item.path) { Button("Move to Trash") { confirmingTrash = true } }
         }
@@ -432,6 +796,7 @@ struct BigRow: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("\(name), \(bytes(item.bytes)), \(age)")
         .accessibilityActions {
+            if let onOpen { Button("Open Folder") { onOpen() } }
             Button("Show in Finder") { reveal(item.path) }
             if trashable(item.path) { Button("Move to Trash") { confirmingTrash = true } }
         }
